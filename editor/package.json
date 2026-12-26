@@ -1,0 +1,25 @@
+{
+  "name": "gutenberg-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Monoworkspace hosting the official WordPress Gutenberg Block Editor.",
+  "license": "GPL-2.0-or-later",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "dev": "vite --config apps/editor/vite.config.js",
+    "start": "vite preview --config apps/editor/vite.config.js --host 0.0.0.0 --port 3000",
+    "build": "npm run build --workspaces --if-present",
+    "lint": "npm run lint --workspaces --if-present"
+  },
+  "devDependencies": {
+    "vite": "^8.4.6"
+  }
+}
+

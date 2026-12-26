@@ -1,0 +1,5 @@
+{
+  "name": "Gutenberg",
+  "description": "Explorer for the imported WordPress Gutenberg Block Editor Handbook, packages, and PHP library files.",
+  "requestFramePermissions": []
+}
