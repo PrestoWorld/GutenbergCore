@@ -9,9 +9,9 @@
     "dist"
   ],
   "scripts": {
-    "dev": "webpack --mode development --watch",
-    "build": "webpack --mode production",
-    "build:min": "webpack --mode production",
+    "dev": "cd editor && npm run dev",
+    "build": "cd editor && npm run build",
+    "build:min": "cd editor && npm run build",
     "build:gutenberg": "cd gutenberg && NODE_ENV=production PRESTO_API=/pw-api/v1 webpack --config webpack.presto.js",
     "dev:gutenberg": "cd gutenberg && PRESTO_API=/pw-api/v1 webpack --watch --config webpack.presto.js"
   },

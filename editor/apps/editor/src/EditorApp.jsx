@@ -69,6 +69,243 @@ import blockStyleCss from '@wordpress/block-library/build-style/style.css?raw';
 import blockEditorCss from '@wordpress/block-library/build-style/editor.css?raw';
 import blockThemeCss from '@wordpress/block-library/build-style/theme.css?raw';
 
+const LEGACY_INNER_CONTAINER =
+  /^wp-block-(?:group|query)__inner-container$/;
+
+function findHtmlTagEnd(html, start) {
+  let quote = null;
+  for (let i = start + 1; i < html.length; i += 1) {
+    const ch = html[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '>') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+/**
+ * Old WordPress templates (and generators such as Tailwind converters) store
+ * group/query blocks with a `<div class="wp-block-*-inner-container">`
+ * wrapper and put the block class at the end of the class attribute. Current
+ * block save functions no longer emit that wrapper, so such blocks fail
+ * validation when the editor loads them. Strip the legacy wrapper tags so the
+ * parsed blocks match the current save output.
+ */
+function stripLegacyInnerContainers(html) {
+  if (typeof html !== 'string' || html.indexOf('__inner-container') === -1) {
+    return html;
+  }
+
+  const removals = [];
+  const lower = html.toLowerCase();
+  let i = 0;
+  while (i < html.length) {
+    const lt = html.indexOf('<', i);
+    if (lt === -1) break;
+    if (html.startsWith('<!--', lt)) {
+      const end = html.indexOf('-->', lt + 4);
+      i = end === -1 ? html.length : end + 3;
+      continue;
+    }
+    if (html.startsWith('</', lt)) {
+      const end = findHtmlTagEnd(html, lt);
+      i = end === -1 ? html.length : end + 1;
+      continue;
+    }
+    const tagMatch = /^<([a-z][a-z0-9-]*)/i.exec(html.slice(lt, lt + 32));
+    if (!tagMatch) {
+      i = lt + 1;
+      continue;
+    }
+    const tagEnd = findHtmlTagEnd(html, lt);
+    if (tagEnd === -1) break;
+    const tagName = tagMatch[1].toLowerCase();
+    if (tagName === 'script' || tagName === 'style') {
+      const close = lower.indexOf('</' + tagName, tagEnd);
+      const closeEnd = close === -1 ? -1 : findHtmlTagEnd(html, close);
+      i = closeEnd === -1 ? html.length : closeEnd + 1;
+      continue;
+    }
+    const tag = html.slice(lt, tagEnd + 1);
+    if (tagName === 'div' && !/\/\s*>$/.test(tag)) {
+      const classMatch = /\bclass\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+      const classNames = classMatch
+        ? (classMatch[2] ?? classMatch[3] ?? '').split(/\s+/)
+        : [];
+      if (classNames.some((name) => LEGACY_INNER_CONTAINER.test(name))) {
+        let depth = 1;
+        let j = tagEnd + 1;
+        while (j < html.length && depth > 0) {
+          const nextLt = html.indexOf('<', j);
+          if (nextLt === -1) break;
+          if (html.startsWith('<!--', nextLt)) {
+            const ce = html.indexOf('-->', nextLt + 4);
+            j = ce === -1 ? html.length : ce + 3;
+            continue;
+          }
+          if (lower.startsWith('</', nextLt)) {
+            const e = findHtmlTagEnd(html, nextLt);
+            if (e === -1) break;
+            if (/^<\/div\b/i.test(html.slice(nextLt, e + 1))) depth -= 1;
+            if (depth === 0) {
+              removals.push([lt, tagEnd + 1], [nextLt, e + 1]);
+            }
+            j = e + 1;
+            continue;
+          }
+          const innerMatch = /^<([a-z][a-z0-9-]*)/i.exec(
+            html.slice(nextLt, nextLt + 32)
+          );
+          if (!innerMatch) {
+            j = nextLt + 1;
+            continue;
+          }
+          const e = findHtmlTagEnd(html, nextLt);
+          if (e === -1) break;
+          const innerTag = html.slice(nextLt, e + 1);
+          const innerName = innerMatch[1].toLowerCase();
+          if (innerName === 'script' || innerName === 'style') {
+            const close = lower.indexOf('</' + innerName, e);
+            const closeEnd = close === -1 ? -1 : findHtmlTagEnd(html, close);
+            j = closeEnd === -1 ? html.length : closeEnd + 1;
+            continue;
+          }
+          if (innerName === 'div' && !/\/\s*>$/.test(innerTag)) depth += 1;
+          j = e + 1;
+        }
+        i = tagEnd + 1;
+        continue;
+      }
+    }
+    i = tagEnd + 1;
+  }
+
+  if (removals.length === 0) return html;
+  removals.sort((a, b) => b[0] - a[0]);
+  let out = html;
+  for (const [start, end] of removals) {
+    out = out.slice(0, start) + out.slice(end);
+  }
+  return out;
+}
+
+const LEGACY_CONTAINER_COMMENT =
+  /<!--\s*\/?wp:(?:group|query|post-template)\b[\s\S]*?-->/g;
+
+function serializeLegacyAttributes(attributes) {
+  if (!attributes || Object.keys(attributes).length === 0) return '';
+  return JSON.stringify(attributes)
+    .replace(/\\\\/g, '\\u005c')
+    .replace(/--/g, '\\u002d\\u002d')
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/&/g, '\\u0026')
+    .replace(/\\"/g, '\\u0022');
+}
+
+/**
+ * Legacy theme templates wrap plain Tailwind HTML in a top-level group block
+ * (plus nested group/query comments and `wp-block-*-inner-container` divs).
+ * The block grammar keeps that raw HTML as the group's own static content,
+ * which cannot match the modern group `save` output and fails validation.
+ * Convert such a template into a valid root group with one Custom HTML inner
+ * block that holds the raw page markup (container wrappers dropped).
+ */
+function normalizeLegacyTemplate(html) {
+  if (typeof html !== 'string' || !html.includes('__inner-container')) {
+    return html;
+  }
+
+  const stripped = stripLegacyInnerContainers(html);
+  const leadingMatch = /^\s*/.exec(stripped);
+  const leading = leadingMatch ? leadingMatch[0] : '';
+  const trimmed = stripped.slice(leading.length);
+  const commentEnd = trimmed.indexOf('-->');
+  if (commentEnd === -1) return html;
+
+  const rootComment = trimmed.slice(0, commentEnd + 3).trim();
+  const rootMatch = /^<!--\s*wp:group\s+(\{[\s\S]*\})\s*-->$/.exec(
+    rootComment
+  );
+  if (!rootMatch) {
+    const clean = stripped.replace(LEGACY_CONTAINER_COMMENT, '').trim();
+    return `<!-- wp:html -->\n${clean}\n<!-- /wp:html -->`;
+  }
+
+  let attrs;
+  try {
+    attrs = JSON.parse(rootMatch[1]);
+  } catch {
+    return html;
+  }
+
+  const rest = trimmed.slice(commentEnd + 3).replace(/^\s+/, '');
+  const openTagMatch = /^<([a-z][a-z0-9-]*)\b/i.exec(rest);
+  if (!openTagMatch) return html;
+  const tagName = openTagMatch[1];
+  const declaredTag = ((attrs && attrs.tagName) || 'div').toLowerCase();
+  if (tagName.toLowerCase() !== declaredTag) {
+    attrs = { ...attrs, tagName: tagName.toLowerCase() };
+  }
+
+  const openEnd = findHtmlTagEnd(rest, 0);
+  if (openEnd === -1) return html;
+  const openTag = rest.slice(0, openEnd + 1);
+
+  const closeComment = '<!-- /wp:group -->';
+  const closeCommentIdx = rest.lastIndexOf(closeComment);
+  if (closeCommentIdx === -1 || closeCommentIdx < openEnd) return html;
+
+  const beforeCloseComment = rest.slice(openEnd + 1, closeCommentIdx);
+  const closeRe = new RegExp('</' + tagName + '\\s*>', 'gi');
+  let lastClose = null;
+  let match;
+  while ((match = closeRe.exec(beforeCloseComment)) !== null) {
+    lastClose = match;
+  }
+  if (!lastClose) return html;
+
+  const interior = beforeCloseComment
+    .slice(0, lastClose.index)
+    .replace(LEGACY_CONTAINER_COMMENT, '')
+    .trim();
+  const suffix = rest.slice(closeCommentIdx + closeComment.length);
+  const commentOut = `<!-- wp:group ${serializeLegacyAttributes(
+    attrs
+  )} -->`;
+  const htmlBlock = interior
+    ? `\n<!-- wp:html -->\n${interior}\n<!-- /wp:html -->\n`
+    : '';
+
+  return `${leading}${commentOut}\n${openTag}${htmlBlock}</${tagName}>\n${closeComment}${suffix}`;
+}
+
+function getBridgeCanvasStyles() {
+  if (typeof window === 'undefined') return [];
+  const html =
+    window.__BOOKOWL_EDITOR__?.settings?.__unstableResolvedAssets?.styles;
+  if (typeof html !== 'string' || !html) return [];
+
+  const imports = [];
+  const linkRe = /<link\b[^>]*>/gi;
+  let match;
+  while ((match = linkRe.exec(html)) !== null) {
+    const tag = match[0];
+    if (!/\brel\s*=\s*["']?stylesheet["']?/i.test(tag)) continue;
+    const hrefMatch = /\bhref\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+    const href = hrefMatch ? (hrefMatch[2] ?? hrefMatch[3] ?? '') : '';
+    if (href) {
+      imports.push(`@import url("${href.replace(/"/g, '\\"')}");`);
+    }
+  }
+
+  return imports.length > 0 ? [{ css: imports.join('\n') }] : [];
+}
+
 function loadInitialState() {
   // Host integration (Bookowl site editor): the page injects the current
   // template content + REST save target via window.__BOOKOWL_EDITOR__.
@@ -83,7 +320,11 @@ function loadInitialState() {
         excerpt: bridge.excerpt || '',
         status: bridge.status || 'Draft',
       },
-      blocks: parse(typeof bridge.content === 'string' ? bridge.content : ''),
+      blocks: parse(
+        normalizeLegacyTemplate(
+          typeof bridge.content === 'string' ? bridge.content : ''
+        )
+      ),
     };
   }
   try {
@@ -92,7 +333,9 @@ function loadInitialState() {
       const saved = JSON.parse(raw);
       return {
         meta: { ...DEFAULT_DOC, ...(saved.meta || {}) },
-        blocks: parse(saved.content || DEFAULT_MARKUP),
+        blocks: parse(
+          normalizeLegacyTemplate(saved.content || DEFAULT_MARKUP)
+        ),
       };
     }
   } catch {
@@ -420,6 +663,62 @@ export default function EditorApp() {
     ],
     [deviceType, responsiveBlockCss]
   );
+
+  useEffect(() => {
+    const html =
+      window.__BOOKOWL_EDITOR__?.settings?.__unstableResolvedAssets?.styles;
+    if (typeof html !== 'string' || !html) return;
+
+    const hrefs = [];
+    const linkRe = /<link\b[^>]*>/gi;
+    let match;
+    while ((match = linkRe.exec(html)) !== null) {
+      const tag = match[0];
+      if (!/\brel\s*=\s*["']?stylesheet["']?/i.test(tag)) continue;
+      const hrefMatch = /\bhref\s*=\s*("([^"]*)"|'([^']*)')/i.exec(tag);
+      const href = hrefMatch ? (hrefMatch[2] ?? hrefMatch[3] ?? '') : '';
+      if (href) hrefs.push(href);
+    }
+    if (hrefs.length === 0) return;
+
+    const appendLinks = (doc) => {
+      if (!doc || !doc.head) return;
+      for (const href of hrefs) {
+        if (doc.head.querySelector(`link[data-bookowl-canvas][href="${CSS.escape(href)}"]`)) {
+          continue;
+        }
+        const link = doc.createElement('link');
+        link.rel = 'stylesheet';
+        link.href = href;
+        link.setAttribute('data-bookowl-canvas', '1');
+        doc.head.appendChild(link);
+      }
+    };
+
+    const injectAll = () => {
+      const canvasIframe = document.querySelector('iframe[name="editor-canvas"]');
+      const canvasDoc = canvasIframe?.contentDocument;
+      if (!canvasDoc || !canvasDoc.head) return false;
+      appendLinks(canvasDoc);
+      const nestedIframes = canvasDoc.querySelectorAll('iframe');
+      for (const nested of nestedIframes) {
+        try {
+          if (nested.contentDocument?.head) {
+            appendLinks(nested.contentDocument);
+          }
+        } catch {
+          // ignore cross-origin iframes
+        }
+      }
+      return true;
+    };
+
+    injectAll();
+    const timer = setInterval(injectAll, 300);
+    return () => {
+      clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (e) => {
