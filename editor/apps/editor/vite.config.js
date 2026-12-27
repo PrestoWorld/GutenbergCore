@@ -7,7 +7,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   root: __dirname,
-  base: (process.env.EDITOR_BASE || '/assets/gutenberg-remake/'),
+  base: (process.env.EDITOR_BASE || '/assets/gutenberg/'),
   plugins: [react()],
   define: {
     'process.env.NODE_ENV': JSON.stringify(process.env.NODE_ENV || 'development'),
@@ -78,8 +78,9 @@ export default defineConfig({
   },
   build: {
     // Build straight into the Bookowl public assets so the Site Editor
-    // can load the bundle from /assets/gutenberg-remake/.
-    outDir: path.resolve(__dirname, '../../../../../../public/assets/gutenberg-remake'),
-    emptyOutDir: true,
+    // can load the bundle from /assets/gutenberg/. Keep the legacy webpack
+    // assets that share this folder (emptyOutDir: false).
+    outDir: path.resolve(__dirname, '../../../../../../public/assets/gutenberg'),
+    emptyOutDir: false,
   },
 });
