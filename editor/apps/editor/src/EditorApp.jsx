@@ -695,16 +695,38 @@ export default function EditorApp() {
       }
     };
 
+    // Prevent links in the editor canvas from navigating the iframe away
+    // from the template being edited. Ctrl/Cmd-click still opens the target
+    // in a new tab so authors can preview it without leaving the editor.
+    const guardLinks = (doc) => {
+      if (!doc || doc.__bookowlLinkGuard) return;
+      doc.__bookowlLinkGuard = true;
+      const stopLinkNavigation = (event) => {
+        const anchor = event.target && typeof event.target.closest === 'function'
+          ? event.target.closest('a[href]')
+          : null;
+        if (!anchor) return;
+        event.preventDefault();
+        if (event.ctrlKey || event.metaKey) {
+          window.open(anchor.href, '_blank', 'noopener');
+        }
+      };
+      doc.addEventListener('click', stopLinkNavigation, true);
+      doc.addEventListener('auxclick', stopLinkNavigation, true);
+    };
+
     const injectAll = () => {
       const canvasIframe = document.querySelector('iframe[name="editor-canvas"]');
       const canvasDoc = canvasIframe?.contentDocument;
       if (!canvasDoc || !canvasDoc.head) return false;
       appendLinks(canvasDoc);
+      guardLinks(canvasDoc);
       const nestedIframes = canvasDoc.querySelectorAll('iframe');
       for (const nested of nestedIframes) {
         try {
           if (nested.contentDocument?.head) {
             appendLinks(nested.contentDocument);
+            guardLinks(nested.contentDocument);
           }
         } catch {
           // ignore cross-origin iframes
